@@ -1,7 +1,7 @@
 """Small in-memory job store, shared with child processes via a local manager."""
 from collections import deque
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from multiprocessing.managers import BaseManager
 import os
 import threading
@@ -15,7 +15,11 @@ def now():
 class JobStore:
     def __init__(self):
         self._jobs = {}
-        self._pending = deque()
+        self._manual = deque()
+        self._scheduled = deque()
+        self._active = {}  # owner -> ordered IDs of queued and running jobs
+        self._finished = deque()
+        self._failed_days = {}
         self._running_owners = set()
         self._lock = threading.RLock()
 
@@ -23,6 +27,9 @@ class JobStore:
         pass
 
     def enqueue(self, payload, owner_id=None):
+        return self._enqueue(payload, owner_id, self._manual)
+
+    def _enqueue(self, payload, owner_id, queue):
         with self._lock:
             job_id = str(uuid4())
             self._jobs[job_id] = {
@@ -31,11 +38,36 @@ class JobStore:
                 'worker_id': None, 'created_at': now(), 'started_at': None,
                 'finished_at': None, 'heartbeat_at': None,
             }
-            self._pending.append(job_id)
+            queue.append(job_id)
+            if owner_id is not None:
+                self._active.setdefault(owner_id, {})[job_id] = None
             return job_id
+
+    def enqueue_scheduled(self, payload, owner_id):
+        """Atomically defer to outstanding work and cool down failed days."""
+        with self._lock:
+            if not owner_id or owner_id in self._active:
+                return None
+            key = (owner_id, payload['scheduled_date'], payload.get('timezone'))
+            failed = self._failed_days.get(key)
+            if failed and now() - self._jobs[failed]['finished_at'] < timedelta(hours=1):
+                return None
+            return self._enqueue(payload, owner_id, self._scheduled)
+
+    def _purge_finished(self):
+        cutoff = now() - timedelta(hours=24)
+        while self._finished:
+            job_id, key = self._finished[0]
+            if self._jobs[job_id]['finished_at'] > cutoff:
+                break
+            self._finished.popleft()
+            del self._jobs[job_id]
+            if self._failed_days.get(key) == job_id:
+                del self._failed_days[key]
 
     def get(self, job_id):
         with self._lock:
+            self._purge_finished()
             job = self._jobs.get(str(job_id))
             if job is None:
                 return None
@@ -43,27 +75,27 @@ class JobStore:
 
     def active_for_owner(self, owner_id):
         with self._lock:
-            return deepcopy([
-                {k: v for k, v in job.items() if k not in ('payload', 'worker_id')}
-                for job in self._jobs.values()
-                if owner_id is not None and job['owner_id'] == owner_id
-                and job['status'] in ('queued', 'running')
-            ])
+            return [self.get(job_id) for job_id in self._active.get(owner_id, ())]
 
     def claim(self, worker_id):
         with self._lock:
-            for index, job_id in enumerate(self._pending):
-                job = self._jobs[job_id]
-                owner_id = job['owner_id']
-                if owner_id in self._running_owners:
-                    continue
-                del self._pending[index]
-                job.update(status='running', stage='starting', worker_id=str(worker_id),
-                           started_at=now(), heartbeat_at=now())
-                if owner_id is not None:
-                    self._running_owners.add(owner_id)
-                return deepcopy({k: job[k] for k in ('id', 'owner_id', 'payload')})
-            return None
+            # Worker polling also expires history while the queue is idle.
+            self._purge_finished()
+            return self._claim(self._manual, worker_id) or self._claim(self._scheduled, worker_id)
+
+    def _claim(self, queue, worker_id):
+        for index, job_id in enumerate(queue):
+            job = self._jobs[job_id]
+            owner_id = job['owner_id']
+            if owner_id in self._running_owners:
+                continue
+            del queue[index]
+            job.update(status='running', stage='starting', worker_id=str(worker_id),
+                       started_at=now(), heartbeat_at=now())
+            if owner_id is not None:
+                self._running_owners.add(owner_id)
+            return deepcopy({k: job[k] for k in ('id', 'owner_id', 'payload')})
+        return None
 
     def heartbeat(self, job_id, worker_id):
         self._change(job_id, worker_id, heartbeat_at=now())
@@ -84,7 +116,18 @@ class JobStore:
             if job and job['status'] == 'running' and job['worker_id'] == str(worker_id):
                 job.update(changes)
                 if job['status'] in ('succeeded', 'failed'):
-                    self._running_owners.discard(job['owner_id'])
+                    owner = job['owner_id']
+                    if owner is not None:
+                        self._running_owners.discard(owner)
+                        del self._active[owner][job_id]
+                        if not self._active[owner]:
+                            del self._active[owner]
+                    payload = job['payload']
+                    key = None
+                    if job['status'] == 'failed' and 'scheduled_date' in payload:
+                        key = (owner, payload['scheduled_date'], payload.get('timezone'))
+                        self._failed_days[key] = job_id
+                    self._finished.append((job_id, key))
 
 
 _store = JobStore()

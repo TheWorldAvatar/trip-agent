@@ -800,6 +800,12 @@ def refine_hotspots(df, columns, hotspots, data_gaps, min_keep_duration,
 
     # filter df to only snapped values
     filtered = df[df["snap_to_hs"] > 0].copy()
+    if filtered.empty:
+        # Gap markers alone cannot form a dwell. Keep the original GPS track
+        # for path detection and preserve its timestamp dtype (including timezone).
+        times = filtered[columns["utc_date"]]
+        dwells = filtered[["zone"]].assign(start_time=times, stop_time=times, duration=0.0)
+        return hotspots.iloc[:0].assign(total_duration=0.0), dwells
 
     # Add fake GPS points to the filtered visits to signify data gaps.
     # These are used to break up visits with long gaps, and are removed later.
@@ -878,6 +884,8 @@ def filter_visits(dwell_table, hotspots, min_visit_timespan, min_visit_duration)
     :return: dataframe containing the visits (columns: start, stop, locationID, duration)
     """
     df = dwell_table.copy().reset_index(drop=True)
+    if df.empty:
+        return df
     df = df.sort_values("start_time")
 
     # Columns used to make other calculations; add extra values on edges to account for shift
@@ -1066,7 +1074,8 @@ def build_paths(gps_data, columns, visits, data_gaps, max_drop_time, min_keep_ti
 
     paths = pd.DataFrame([], columns=path_cols)
 
-    visits.loc[:, "type"] = "visit"
+    # A continuous journey can have no visits. Allow an empty visits table.
+    visits["type"] = "visit"
 
     # Consider significant gaps in GPS data to break trips, as well as visits
     data_gaps.columns = ["start_time", "stop_time"]
@@ -1289,7 +1298,7 @@ def build_incident_table(paths, hotspots, visits, gaps, pid):
         incidents = pd.concat(
             [paths[incident_columns], visits[incident_columns]], axis=0)
 
-    incidents.loc[:, "interact_id"] = pid  # TODO: change interact_id
+    incidents["interact_id"] = pid
     incidents = incidents[["interact_id"] + incident_columns]
     incidents = incidents.sort_values("start_time")
     return incidents

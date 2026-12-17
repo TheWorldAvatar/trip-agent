@@ -57,6 +57,37 @@ class TimeSeriesClient:
 
         return timeseries
 
+    @contextmanager
+    def transaction(self):
+        with self.connect() as conn:
+            conn.setAutoCommit(False)
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+    def invalidate_exposures(self, iris, time_class, lower, upper, conn):
+        """Only the Ontop implementation restricts deletion to an individual data IRI."""
+        if not iris:
+            return
+        from agent.utils.postgis_client import postgis_client
+        if time_class == 'java.time.Instant':
+            start = stack_clients_view.java.time.Instant.parse(lower)
+            end = stack_clients_view.java.time.Instant.parse(upper)
+        elif time_class == 'java.lang.Double':
+            from datetime import datetime
+            start = datetime.fromisoformat(lower.replace('Z', '+00:00')).timestamp()
+            end = datetime.fromisoformat(upper.replace('Z', '+00:00')).timestamp()
+        else:
+            raise ValueError('Unsupported exposure time class: ' + time_class)
+        client = stack_clients_view.TimeSeriesRDBClientOntop(
+            stack_clients_view.java.lang.Class.forName(time_class))
+        for iri, schema in postgis_client.exposure_schemas(iris).items():
+            client.setSchema(schema)
+            client.deleteRows(iri, start, end, conn)
+
     def add_time_series(self, time_series):
         with self.connect() as conn:
             self.tsclient.addTimeSeriesData(time_series, conn)

@@ -17,6 +17,14 @@ def execute_job(job, store=jobs, worker_id=None):
     def progress(stage):
         store.progress(job['id'], worker_id, stage)
         logger.info('Trip job %s stage: %s', job['id'], stage)
+    scheduled = 'scheduled_date' in payload
+    if scheduled:
+        from datetime import date
+        from agent.utils.postgis_client import postgis_client
+        day = date.fromisoformat(payload['scheduled_date'])
+        owner = job['owner_id']
+        if (owner, payload['timezone'], day) not in postgis_client.pending_timeline_days(owner, day):
+            return 'Already processed or timezone changed'
     kg_client = KgClient()
     if job['owner_id'] is not None:
         progress('resolving_owned_trajectories')
@@ -30,7 +38,7 @@ def execute_job(job, store=jobs, worker_id=None):
     return process_trajectories(
         point_iris, payload.get('lowerbound'), payload.get('upperbound'), participant_id,
         kg_client=kg_client, update_timeline_table=job['owner_id'] is not None,
-        progress=progress)
+        progress=progress, scheduled=scheduled)
 
 
 def run_job(job, worker_id, store=jobs, execute=execute_job):

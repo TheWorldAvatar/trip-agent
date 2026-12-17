@@ -113,7 +113,8 @@ def get_authenticated_user_id(authorization_header):
 
 
 def process_trajectories(point_iris, lowerbound, upperbound, participant_id,
-                         kg_client=None, update_timeline_table=False, progress=None):
+                         kg_client=None, update_timeline_table=False, progress=None,
+                         scheduled=False):
     """Detect one trajectory across several point time series and persist per point."""
     kg_client = kg_client or KgClient()
     progress = progress or (lambda stage: None)
@@ -147,6 +148,8 @@ def process_trajectories(point_iris, lowerbound, upperbound, participant_id,
     if not trajectory_frames:
         message = 'Time series data is empty'
         logger.error(message)
+        if scheduled:
+            raise RuntimeError(message)
         return message
 
     dataframe = pd.concat(trajectory_frames, ignore_index=True)
@@ -177,6 +180,14 @@ def process_trajectories(point_iris, lowerbound, upperbound, participant_id,
         logger.error(err_msg)
         raise
 
+    if scheduled and (detected_gps.empty or len(detected_gps) != len(dataframe)):
+        raise RuntimeError('Incomplete trip detection for scheduled day')
+    if not detected_gps.empty and detected_gps[CH_TRIP_INDEX].eq(0).all():
+        logger.warning(
+            'No trips detected in %d GPS points from %s to %s. '
+            'No movement segment met the trip criteria. All points have trip index 0.',
+            len(detected_gps), detected_gps['utc_date'].min(), detected_gps['utc_date'].max())
+    pending_writes = []
     progress('uploading_trip_time_series')
     for point_iri, point_data in detected_gps.groupby('_point_iri', sort=False):
         time_series_client = TimeSeriesClient(point_iri)
@@ -200,7 +211,22 @@ def process_trajectories(point_iris, lowerbound, upperbound, participant_id,
             data_iri_list=[trip],
             values=[trip_list_int],
         )
-        time_series_client.add_time_series(time_series=time_series_trip_visit)
+        if scheduled:
+            pending_writes.append((point_iri, time_series_client, time_series_trip_visit))
+        else:
+            time_series_client.add_time_series(time_series=time_series_trip_visit)
+
+    if scheduled:
+        # Invalidate only observations for the affected trajectories and local day.
+        # Commit together with trip time series; shared-table publication is retried separately.
+        progress('publishing_scheduled_time_series')
+        with pending_writes[0][1].transaction() as connection:
+            for point_iri, client, series in pending_writes:
+                exposures = kg_client.get_exposure_iris(point_iri)
+                if exposures:
+                    client.invalidate_exposures(exposures, kg_client.get_java_time_class(point_iri),
+                                                lowerbound, upperbound, connection)
+                client.tsclient.addTimeSeriesData(series, connection)
 
     logger.info('Finished uploading trip time series for %d trajectories (%d points)',
                 len(point_iris), len(detected_gps))
