@@ -1,5 +1,26 @@
 # Trip agent
 
+## Optional Timeline scheduler
+
+Enable only on the Timeline stack. Set
+`TIMELINE_TRIP_SCHEDULER_ENABLED=true`. The default is off.
+
+`TRIP_SCHEDULER_INTERVAL_SECONDS` defaults to 600. Each cycle can enqueue one day
+for every eligible owner. `TRIP_WORKER_CONCURRENCY` defaults to 4 and limits how
+many jobs run at once. Workers claim eligible manual requests before scheduled jobs.
+Running jobs continue uninterrupted, and jobs for the same owner run serially.
+Successful and failed job records expire 24 hours after completion or earlier
+if the in-memory queue restarts.
+
+Each `getDatesWithData` request refreshes `last_requested_at`. The scheduler uses the owner's most recently requested timezone across all GPS devices, ignoring devices without
+a cache entry. If no timezone is available or different timezones tie for the
+latest request, the scheduler skips that user. Each cycle includes today
+and earlier local dates with unassigned points, with one outstanding job per owner.
+A failed day cools down for one hour in memory. Restarts rediscover pending dates.
+
+Scheduled runs replace the full local day's trip assignments and invalidate exposure observations for the affected trajectories within that day. The client
+must recalculate exposures.
+
 ## Prerequisite
 
 This agent makes use of the outgoing stack endpoint <https://github.com/TheWorldAvatar/stack/tree/main/stack-manager#outgoing-stack-endpoint> for querying. Therefore please make sure that time series data is retrievable at this endpoint.

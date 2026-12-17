@@ -35,13 +35,12 @@ class PostGISClient:
                                   WHERE d.device_id = sp.phone_id AND d.sensor_class = 'GPSDevice')
                 ), requests AS (
                     SELECT f.user_id, c.timezone, c.last_requested_at,
-                           MAX(c.last_requested_at) OVER (PARTITION BY f.user_id) AS latest,
-                           BOOL_AND(c.timezone IS NOT NULL) OVER (PARTITION BY f.user_id) AS complete
+                           MAX(c.last_requested_at) OVER (PARTITION BY f.user_id) AS latest
                     FROM phones f LEFT JOIN public.device_date_cache c USING (device_id)
                 ), owners AS (
                     -- With no timestamp, all legacy zones tie. Only a single zone is safe.
                     SELECT user_id,
-                           CASE WHEN BOOL_AND(complete) AND COUNT(DISTINCT timezone) = 1
+                           CASE WHEN COUNT(DISTINCT timezone) = 1
                                 THEN MIN(timezone) END AS zone
                     FROM requests
                     WHERE last_requested_at IS NOT DISTINCT FROM latest
