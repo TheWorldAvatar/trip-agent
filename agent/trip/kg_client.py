@@ -1,6 +1,5 @@
 from agent.utils.stack_gateway import stack_clients_view
 from agent.utils.stack_configs import BLAZEGRAPH_URL, STACK_OUTGOING
-import time
 import uuid
 import json
 from py4j.java_gateway import JavaObject
@@ -10,7 +9,8 @@ from agent.trip.utilities import wgs_to_utm_code
 import requests
 from urllib.parse import urlsplit
 from agent.utils.env_configs import NAMESPACE
-from agent.utils.query_ranges import fetch_time_series_rows, is_range_failure
+from agent.utils.query_ranges import fetch_time_series_rows
+from agent.utils.store_retry import RetryRemoteStoreClient
 
 PREFIX = 'https://www.theworldavatar.com/kg/ontoexposure/'
 TRIP = PREFIX + 'Trip'
@@ -24,7 +24,7 @@ ONTODEVICE_NAMESPACE = 'https://www.theworldavatar.com/kg/ontodevice/'
 class KgClient():
     def __init__(self):
         self.remote_store_client = RetryRemoteStoreClient(
-            stack_clients_view.RemoteStoreClient(STACK_OUTGOING, BLAZEGRAPH_URL))
+            stack_clients_view.RemoteStoreClient(STACK_OUTGOING, BLAZEGRAPH_URL), outgoing=True)
 
         # check if namespace exists, if not initialise
         r = requests.head(BLAZEGRAPH_URL)
@@ -87,6 +87,17 @@ class KgClient():
         parsed_results = json.loads(query_results.toString())
         return [result['point'] for result in parsed_results]
 
+    def get_exposure_iris(self, point_iri):
+        query = f"""
+        SELECT DISTINCT ?result WHERE {{
+            <{point_iri}> <{HAS_TIME_SERIES}> ?series .
+            ?result <{HAS_TIME_SERIES}> ?series ; a <{PREFIX}ExposureResult> .
+            FILTER (?result != <{point_iri}>)
+        }}
+        """
+        rows = self.remote_store_client.executeQuery(query)
+        return [row['result'] for row in json.loads(rows.toString())]
+
     def get_time_series_iri(self, point_iri: str):
         query = f"""
         SELECT ?time_series
@@ -94,7 +105,7 @@ class KgClient():
             <{point_iri}> <{HAS_TIME_SERIES}> ?time_series.
         }}
         """
-        query_results = self.remote_store_client.executeQuery(query)
+        query_results = self.remote_store_client.executeQuery(query, required=True)
         return query_results.getJSONObject(0).getString('time_series')
 
     def instantiate_trip(self):
@@ -112,7 +123,7 @@ class KgClient():
             <{point_iri}> <{HAS_TIME_SERIES}>/<{HAS_TIME_CLASS}> ?time_class.
         }}
         """
-        query_results = self.remote_store_client.executeQuery(query)
+        query_results = self.remote_store_client.executeQuery(query, required=True)
         return query_results.getJSONObject(0).getString('time_class')
 
     def get_trajectory_time_series(self, point_iri: str, lowerbound, upperbound):
@@ -208,27 +219,3 @@ class KgClient():
         except (ValueError, TypeError):
             class_name = self.get_java_time_class(point_iri)
             return stack_clients_view.TimeSeriesClientFactory.timestampFactory(class_name, time)
-
-
-class RetryRemoteStoreClient:
-    def __init__(self, java_client, max_retries=3, delay=10):
-        self.java_client = java_client
-        self.max_retries = max_retries
-        self.delay = delay
-
-    def executeQuery(self, query, *, split_on_failure=False):
-        for attempt in range(1, self.max_retries + 1):
-            try:
-                return self.java_client.executeQuery(query)
-            except Exception as e:
-                # The time-series caller handles interrupted responses by splitting.
-                if split_on_failure and is_range_failure(e):
-                    raise
-                print(f"Attempt {attempt} failed: {e}")
-                if attempt == self.max_retries:
-                    raise
-                time.sleep(self.delay)
-
-    # forward other methods if needed
-    def __getattr__(self, name):
-        return getattr(self.java_client, name)
