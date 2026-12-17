@@ -1,4 +1,6 @@
 """Start the HTTP server and configurable independent calculation workers."""
+import argparse
+import logging
 import os
 import signal
 import subprocess
@@ -9,7 +11,8 @@ from pathlib import Path
 from agent.jobs.store import start_queue_server
 
 
-def main():
+def main(debug_server=False):
+    logging.basicConfig(level=logging.INFO)
     worker_count = int(os.environ.get('TRIP_WORKER_CONCURRENCY', '4'))
     if worker_count < 1:
         raise ValueError('TRIP_WORKER_CONCURRENCY must be a positive integer')
@@ -30,13 +33,23 @@ def main():
     children = []
     result = 0
     try:
+        if os.environ.get('TIMELINE_TRIP_SCHEDULER_ENABLED', 'false').lower() == 'true':
+            logging.info('Automated Timeline trip scheduler enabled. Starting scheduler process.')
+            children.append(subprocess.Popen(
+                [sys.executable, '-m', 'agent.jobs.scheduler'], start_new_session=True, env=environment))
+        else:
+            logging.info('Automated Timeline trip scheduler disabled.')
         for _ in range(worker_count):
             children.append(subprocess.Popen(
                 [sys.executable, '-m', 'agent.jobs.worker'], start_new_session=True, env=environment))
-        children.append(subprocess.Popen([
+        server = [
+            sys.executable, '-m', 'flask', 'run', '--no-reload',
+            '--host', '0.0.0.0', '--port', '5000'
+        ] if debug_server else [
             'gunicorn', '--bind', '0.0.0.0:5000', '--timeout', '600',
             '-w', '1', '--threads', '4', 'agent.app:app'
-        ], start_new_session=True, env=environment))
+        ]
+        children.append(subprocess.Popen(server, start_new_session=True, env=environment))
         while not stopping:
             if any(child.poll() is not None for child in children):
                 # Let the container orchestrator restart the service.
@@ -64,4 +77,6 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--debug-server', action='store_true', help='Serve HTTP with Flask under debugpy')
+    sys.exit(main(debug_server=parser.parse_args().debug_server))

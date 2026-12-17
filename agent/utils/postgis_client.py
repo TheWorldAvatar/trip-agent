@@ -23,6 +23,66 @@ class PostGISClient:
             port=self.port,
         )
 
+    def pending_timeline_days(self, owner=None, day=None):
+        """Return user-local days containing at least one unassigned point."""
+        with closing(self.connect()) as connection, connection, connection.cursor() as cursor:
+            cursor.execute("""
+                WITH phones AS (
+                    SELECT DISTINCT sp.user_id, sp.phone_id AS device_id
+                    FROM timeline."smartPhone" sp
+                    WHERE sp.user_id IS NOT NULL AND (%s IS NULL OR sp.user_id = %s)
+                      AND EXISTS (SELECT 1 FROM public.devices d
+                                  WHERE d.device_id = sp.phone_id AND d.sensor_class = 'GPSDevice')
+                ), requests AS (
+                    SELECT f.user_id, c.timezone, c.last_requested_at,
+                           MAX(c.last_requested_at) OVER (PARTITION BY f.user_id) AS latest,
+                           BOOL_AND(c.timezone IS NOT NULL) OVER (PARTITION BY f.user_id) AS complete
+                    FROM phones f LEFT JOIN public.device_date_cache c USING (device_id)
+                ), owners AS (
+                    -- With no timestamp, all legacy zones tie. Only a single zone is safe.
+                    SELECT user_id,
+                           CASE WHEN BOOL_AND(complete) AND COUNT(DISTINCT timezone) = 1
+                                THEN MIN(timezone) END AS zone
+                    FROM requests
+                    WHERE last_requested_at IS NOT DISTINCT FROM latest
+                    GROUP BY user_id
+                ), candidates AS (
+                    SELECT DISTINCT o.user_id, o.zone, a.local_date
+                    FROM owners o JOIN phones f USING (user_id)
+                    JOIN public.device_available_dates a ON a.device_id = f.device_id
+                        AND a.timezone = o.zone
+                    WHERE (%s IS NULL OR a.local_date = %s)
+                      AND a.local_date <= (CURRENT_TIMESTAMP AT TIME ZONE o.zone)::date
+                )
+                SELECT c.user_id, c.zone, c.local_date FROM candidates c
+                WHERE EXISTS (
+                    SELECT 1 FROM phones f JOIN public.trajectory_points p USING (device_id)
+                    WHERE f.user_id = c.user_id AND p.trip IS NULL
+                      AND p.time >= EXTRACT(EPOCH FROM (c.local_date::timestamp AT TIME ZONE c.zone)) * 1000
+                      AND p.time < EXTRACT(EPOCH FROM ((c.local_date + 1)::timestamp AT TIME ZONE c.zone)) * 1000
+                )
+                UNION ALL
+                SELECT user_id, NULL, NULL FROM owners WHERE zone IS NULL
+                ORDER BY 3 DESC NULLS FIRST, 1
+            """, (owner, owner, day, day))
+            return cursor.fetchall()
+
+    def exposure_schemas(self, iris):
+        """Locate registered result IRIs; metadata may precede registration."""
+        from psycopg2 import sql
+        schemas = {}
+        with closing(self.connect()) as connection, connection, connection.cursor() as cursor:
+            cursor.execute("""SELECT table_schema FROM information_schema.tables
+                              WHERE table_name = 'time_series_data_iri'""")
+            for (schema,) in cursor.fetchall():
+                cursor.execute(sql.SQL("SELECT data_iri FROM {} WHERE data_iri = ANY(%s)").format(
+                    sql.Identifier(schema, 'time_series_data_iri')), (list(iris),))
+                for (iri,) in cursor.fetchall():
+                    if iri in schemas:
+                        raise RuntimeError('Ambiguous exposure time series registration')
+                    schemas[iri] = schema
+        return schemas
+
     def add_point_to_trip(self, point_iri: str, trip_iri: str):
         """Create the supporting database objects and store a point-trip mapping."""
         with closing(self.connect()) as connection, connection:

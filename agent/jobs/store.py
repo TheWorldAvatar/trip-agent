@@ -34,6 +34,21 @@ class JobStore:
             self._pending.append(job_id)
             return job_id
 
+    def enqueue_scheduled(self, payload, owner_id):
+        """Atomically defer to outstanding work and cool down failed days."""
+        with self._lock:
+            if not owner_id or owner_id in self._running_owners:
+                return None
+            if any(self._jobs[key]['owner_id'] == owner_id for key in self._pending):
+                return None
+            for job in reversed(self._jobs.values()):
+                if job['owner_id'] != owner_id or job['payload'] != payload:
+                    continue
+                if job['status'] == 'failed' and (now() - job['finished_at']).total_seconds() < 3600:
+                    return None
+                break
+            return self.enqueue(payload, owner_id)
+
     def get(self, job_id):
         with self._lock:
             job = self._jobs.get(str(job_id))
