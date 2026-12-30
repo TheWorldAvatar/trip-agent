@@ -21,6 +21,7 @@ class JobStore:
         self._finished = deque()
         self._failed_days = {}
         self._running_owners = set()
+        self._worker_jobs = {}
         self._lock = threading.RLock()
 
     def initialize(self):
@@ -90,12 +91,20 @@ class JobStore:
             if owner_id in self._running_owners:
                 continue
             del queue[index]
+            self._worker_jobs[str(worker_id)] = job_id
             job.update(status='running', stage='starting', worker_id=str(worker_id),
                        started_at=now(), heartbeat_at=now())
             if owner_id is not None:
                 self._running_owners.add(owner_id)
             return deepcopy({k: job[k] for k in ('id', 'owner_id', 'payload')})
         return None
+
+    def abandon_worker(self, worker_id):
+        # Supervisor calls only after the child has exited.
+        with self._lock:
+            job_id = self._worker_jobs.get(worker_id)
+            if job_id:
+                self.finish(job_id, worker_id, error="Worker exited")
 
     def heartbeat(self, job_id, worker_id):
         self._change(job_id, worker_id, heartbeat_at=now())
@@ -116,6 +125,7 @@ class JobStore:
             if job and job['status'] == 'running' and job['worker_id'] == str(worker_id):
                 job.update(changes)
                 if job['status'] in ('succeeded', 'failed'):
+                    self._worker_jobs.pop(str(worker_id), None)
                     owner = job['owner_id']
                     if owner is not None:
                         self._running_owners.discard(owner)

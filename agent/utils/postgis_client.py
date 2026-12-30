@@ -1,4 +1,5 @@
-from contextlib import closing
+import json
+from contextlib import closing, contextmanager
 from urllib.parse import urlparse
 
 import psycopg2
@@ -16,6 +17,7 @@ class PostGISClient:
 
     def connect(self):
         return psycopg2.connect(
+            options='-c idle_in_transaction_session_timeout=5min',
             dbname=self.dbname,
             user=RDB_USER,
             password=RDB_PASSWORD,
@@ -56,7 +58,7 @@ class PostGISClient:
                 SELECT c.user_id, c.zone, c.local_date FROM candidates c
                 WHERE EXISTS (
                     SELECT 1 FROM phones f JOIN public.trajectory_points p USING (device_id)
-                    WHERE f.user_id = c.user_id AND p.trip IS NULL
+                    WHERE f.user_id = c.user_id AND (p.trip IS NULL OR p.trip_window_id IS NULL)
                       AND p.time >= EXTRACT(EPOCH FROM (c.local_date::timestamp AT TIME ZONE c.zone)) * 1000
                       AND p.time < EXTRACT(EPOCH FROM ((c.local_date + 1)::timestamp AT TIME ZONE c.zone)) * 1000
                 )
@@ -104,51 +106,64 @@ class PostGISClient:
                     (point_iri, trip_iri),
                 )
 
-    def update_timeline_trips(self, assignments):
-        """Overwrite only detected points. The caller owns replacement scope.
+    @contextmanager
+    def lock_trajectories(self, points):
+        """Hold session locks until publication commits. Closing releases them on failure."""
+        with closing(self.connect()) as conn, conn.cursor() as cur:
+            conn.autocommit = True
+            from agent.utils.coordination import acquire_points
+            acquire_points(cur, points)
+            yield
 
-        Legacy time-series output is committed separately; errors propagate so
-        a retry can repair either output. No whole-range clearing is performed.
-        """
-        from psycopg2.extras import execute_values
-        if not assignments:
-            return
-        with closing(self.connect()) as connection, connection:
-            with connection.cursor() as cursor:
-                cursor.execute("CREATE TEMP TABLE timeline_trip_batch ("
-                               "point_iri TEXT, source_time DOUBLE PRECISION, trip INTEGER, "
-                               "PRIMARY KEY (point_iri, source_time)) ON COMMIT DROP")
-                # Last assignment wins for a repeated source point.
-                rows = {(iri, time): trip for iri, time, trip in assignments}
-                execute_values(cursor, "INSERT INTO timeline_trip_batch VALUES %s",
-                               [(iri, time, trip) for (iri, time), trip in rows.items()])
-                # Resolve each trajectory once, rather than storing its IRI on every point.
-                cursor.execute("""
-                    CREATE TEMP TABLE timeline_trip_devices (
-                        device_id TEXT PRIMARY KEY, point_iri TEXT NOT NULL UNIQUE
-                    ) ON COMMIT DROP
-                """)
-                cursor.execute("""
-                    INSERT INTO timeline_trip_devices
-                    SELECT d.device_id, public.get_point_iri(d.device_id)::TEXT
-                    FROM (SELECT DISTINCT device_id::TEXT FROM public.devices
-                          WHERE sensor_class = 'GPSDevice') d
-                    WHERE public.get_point_iri(d.device_id)::TEXT IN
-                          (SELECT DISTINCT point_iri FROM timeline_trip_batch)
-                """)
-                cursor.execute("SELECT device_id FROM timeline_trip_devices ORDER BY device_id")
-                for (device_id,) in cursor.fetchall():
-                    cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                                   (device_id,))
-                cursor.execute("""
-                    UPDATE public.trajectory_points p SET trip = b.trip
-                    FROM timeline_trip_batch b JOIN timeline_trip_devices d
-                      ON d.point_iri = b.point_iri
-                    WHERE p.device_id = d.device_id AND p.source_time = b.source_time
-                """)
-                if cursor.rowcount != len(rows):
-                    raise RuntimeError("Timeline points are missing; backfill the shared "
-                                       "trajectory table before processing trips")
+    def update_timeline_trips(self, assignments, window, connection):
+        """Publish on the same JDBC transaction as the time series and invalidation."""
+        rows = {(iri, time): trip for iri, time, trip in assignments}
+        with closing(connection.createStatement()) as stmt:
+            stmt.execute("""
+                CREATE TEMP TABLE timeline_trip_batch (
+                    point_iri text, source_time double precision, trip integer,
+                    PRIMARY KEY (point_iri, source_time)
+                ) ON COMMIT DROP
+            """)
+        with closing(connection.prepareStatement("""
+                INSERT INTO timeline_trip_batch
+                SELECT v->>0, (v->>1)::double precision, (v->>2)::integer
+                FROM jsonb_array_elements(?::jsonb) AS v
+        """)) as batch:
+            records = [(iri, time, trip) for (iri, time), trip in rows.items()]
+            for offset in range(0, len(records), 5000):
+                batch.setString(1, json.dumps(records[offset:offset + 5000], allow_nan=False))
+                batch.executeUpdate()
+        with closing(connection.createStatement()) as stmt:
+            stmt.execute("""
+                CREATE TEMP TABLE timeline_trip_devices (
+                    device_id text PRIMARY KEY, point_iri text NOT NULL UNIQUE
+                ) ON COMMIT DROP
+            """)
+            stmt.execute("""
+                INSERT INTO timeline_trip_devices
+                SELECT d.device_id, public.get_point_iri(d.device_id)::text
+                FROM (SELECT DISTINCT device_id::text FROM public.devices
+                      WHERE sensor_class = 'GPSDevice') d
+                WHERE public.get_point_iri(d.device_id)::text IN
+                      (SELECT DISTINCT point_iri FROM timeline_trip_batch)
+            """)
+            with closing(stmt.executeQuery("""
+                SELECT pg_advisory_xact_lock(hashtextextended(device_id, 0))
+                FROM timeline_trip_devices ORDER BY device_id
+            """)) as locks:
+                while locks.next():
+                    pass
+        with closing(connection.prepareStatement("""
+                UPDATE public.trajectory_points p SET trip = b.trip, trip_window_id = ?::uuid
+                FROM timeline_trip_batch b JOIN timeline_trip_devices d
+                  ON d.point_iri = b.point_iri
+                WHERE p.device_id = d.device_id AND p.source_time = b.source_time
+        """)) as update:
+            update.setString(1, window)
+            if update.executeUpdate() != len(rows):
+                raise RuntimeError("Timeline points are missing; backfill the shared "
+                                   "trajectory table before processing trips")
 
 
 postgis_client = PostGISClient()

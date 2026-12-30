@@ -14,6 +14,7 @@ from agent.utils.store_retry import RetryRemoteStoreClient
 
 PREFIX = 'https://www.theworldavatar.com/kg/ontoexposure/'
 TRIP = PREFIX + 'Trip'
+WINDOW = PREFIX + 'TripProcessingWindowID'
 TIMESERIES_NAMESPACE = 'https://www.theworldavatar.com/kg/ontotimeseries/'
 HAS_TIME_SERIES = TIMESERIES_NAMESPACE + 'hasTimeSeries'
 HAS_TIME_CLASS = TIMESERIES_NAMESPACE + 'hasTimeClass'
@@ -64,6 +65,54 @@ class KgClient():
             trip = query_results.getJSONObject(0).getString('trip')
 
         return trip
+
+    def get_window(self, point_iri):
+        query = f"""
+            SELECT DISTINCT ?measure WHERE {{
+                <{point_iri}> <{HAS_TIME_SERIES}> ?series .
+                ?measure <{HAS_TIME_SERIES}> ?series ; a <{WINDOW}> .
+            }}
+        """
+        rows = json.loads(self.remote_store_client.executeQuery(query).toString())
+        if len(rows) > 1:
+            raise RuntimeError('Multiple processing window measures on one trajectory')
+        return rows[0]['measure'] if rows else None
+
+    def instantiate_window(self):
+        iri = PREFIX + 'tripProcessingWindowID/' + str(uuid.uuid4())
+        self.remote_store_client.executeUpdate(f'INSERT DATA {{ <{iri}> a <{WINDOW}> }}')
+        return iri
+
+    def window_extents(self, measure, time_class):
+        path = ('time:inXSDDateTime' if time_class == 'java.time.Instant'
+                else 'time:inTimePosition/time:numericPosition')
+        query = f"""
+            PREFIX time: <http://www.w3.org/2006/time#>
+            PREFIX ts: <{TIMESERIES_NAMESPACE}>
+            SELECT ?window (MIN(?t) AS ?first) (MAX(?t) AS ?last) WHERE {{
+                ?obs ts:observationOf <{measure}> ;
+                     ts:hasResult/ts:hasValue ?window ;
+                     time:hasTime/{path} ?t .
+            }} GROUP BY ?window
+        """
+        return json.loads(self.remote_store_client.executeQuery(query).toString())
+
+    def check_window_scope(self, measures, windows):
+        """A single-point job must never replace part of a multi-device window."""
+        allowed = ', '.join(f'<{iri}>' for iri in measures if iri)
+        for offset in range(0, len(windows), 200):
+            values = ' '.join(json.dumps(w) for w in windows[offset:offset + 200])
+            query = f"""
+                PREFIX ts: <{TIMESERIES_NAMESPACE}>
+                SELECT ?measure WHERE {{
+                    VALUES ?id {{ {values} }}
+                    ?measure a <{WINDOW}> .
+                    ?obs ts:observationOf ?measure ; ts:hasResult/ts:hasValue ?id .
+                    FILTER (?measure NOT IN ({allowed}))
+                }} LIMIT 1
+            """
+            if not self.remote_store_client.executeQuery(query).isEmpty():
+                raise ValueError('Joint processing window requires all devices. Use the Timeline route.')
 
     def get_point_iris(self, user_id: str):
         """Return the distinct geolocation point IRIs belonging to a user."""

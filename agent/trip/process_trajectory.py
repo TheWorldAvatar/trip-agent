@@ -2,6 +2,7 @@ from flask import Blueprint, request
 from functools import lru_cache
 from agent.jobs.store import jobs
 from agent.utils.ts_client import TimeSeriesClient
+from agent.utils.coordination import restart_on_refresh
 from twa import agentlogging
 import pandas as pd
 import jwt
@@ -112,24 +113,46 @@ def get_authenticated_user_id(authorization_header):
     return user_id
 
 
+@restart_on_refresh
 def process_trajectories(point_iris, lowerbound, upperbound, participant_id,
                          kg_client=None, update_timeline_table=False, progress=None,
                          scheduled=False):
     """Detect one trajectory across several point time series and persist per point."""
     kg_client = kg_client or KgClient()
     progress = progress or (lambda stage: None)
+    with postgis_client.lock_trajectories(point_iris):
+        return _process_window(point_iris, lowerbound, upperbound, participant_id,
+                               kg_client, update_timeline_table, progress, scheduled)
+
+
+def _process_window(point_iris, lowerbound, upperbound, participant_id,
+                    kg_client, update_timeline_table, progress, scheduled):
+    from uuid import uuid4
+    from agent.trip.windows import expand, instant
+
+    progress('resolving_processing_windows')
+    measures = {p: kg_client.get_window(p) for p in point_iris}
+    classes = {p: kg_client.get_java_time_class(p) for p in point_iris}
+    if set(classes.values()) - {'java.time.Instant', 'java.lang.Double'}:
+        raise ValueError('Trip processing requires Instant or Double timestamps')
+    extents = [row for point, measure in measures.items() if measure
+               for row in kg_client.window_extents(measure, classes[point])]
+    start, end, affected = expand(lowerbound, upperbound, extents)
+    if affected:
+        kg_client.check_window_scope(measures.values(), affected)
+    window = str(uuid4())
     trajectory_frames = []
 
     for point_iri in point_iris:
-        point_upperbound = upperbound
-        point_lowerbound = lowerbound
-        if upperbound is not None:
-            point_upperbound = kg_client.convert_input_time_for_timeseries(
-                time=upperbound, point_iri=point_iri)
-        if lowerbound is not None:
-            point_lowerbound = kg_client.convert_input_time_for_timeseries(
-                time=lowerbound, point_iri=point_iri)
+        def bound(value):
+            if value is None:
+                return None
+            if classes[point_iri] == 'java.lang.Double':
+                return float(value)
+            return kg_client.convert_input_time_for_timeseries(
+                time=instant(value), point_iri=point_iri)
 
+        point_lowerbound, point_upperbound = bound(start), bound(end)
         progress('reading_trajectory')
         logger.info('Querying time series data for %s', point_iri)
         dataframe, _, time_list_for_java = kg_client.get_trajectory_time_series(
@@ -141,6 +164,8 @@ def process_trajectories(point_iris, lowerbound, upperbound, participant_id,
             continue
 
         dataframe = dataframe.copy()
+        # Instant observations are timezone-aware, epoch seconds are usually naive.
+        dataframe['utc_date'] = pd.to_datetime(dataframe['utc_date'], utc=True).dt.tz_localize(None)
         dataframe['_point_iri'] = point_iri
         dataframe['_time_for_java'] = time_list_for_java
         trajectory_frames.append(dataframe)
@@ -180,14 +205,17 @@ def process_trajectories(point_iris, lowerbound, upperbound, participant_id,
         logger.error(err_msg)
         raise
 
-    if scheduled and (detected_gps.empty or len(detected_gps) != len(dataframe)):
-        raise RuntimeError('Incomplete trip detection for scheduled day')
+    if (detected_gps.empty or len(detected_gps) != len(dataframe)
+            or not detected_gps.index.sort_values().equals(dataframe.index)
+            or detected_gps[CH_TRIP_INDEX].isna().any()):
+        raise RuntimeError('Incomplete trip detection for processing window')
     if not detected_gps.empty and detected_gps[CH_TRIP_INDEX].eq(0).all():
         logger.warning(
             'No trips detected in %d GPS points from %s to %s. '
             'No movement segment met the trip criteria. All points have trip index 0.',
             len(detected_gps), detected_gps['utc_date'].min(), detected_gps['utc_date'].max())
     pending_writes = []
+    assignments = []
     progress('uploading_trip_time_series')
     for point_iri, point_data in detected_gps.groupby('_point_iri', sort=False):
         time_series_client = TimeSeriesClient(point_iri)
@@ -204,50 +232,45 @@ def process_trajectories(point_iris, lowerbound, upperbound, participant_id,
                 class_list=[stack_clients_view.java.lang.Integer.TYPE],
             )
 
-        # py4j requires Python-native int values; pandas scalars will not work.
-        trip_list_int = [int(x) for x in point_data[CH_TRIP_INDEX]]
-        time_series_trip_visit = time_series_client.create_time_series(
-            times=point_data['_time_for_java'].tolist(),
-            data_iri_list=[trip],
-            values=[trip_list_int],
-        )
-        if scheduled:
-            pending_writes.append((point_iri, time_series_client, time_series_trip_visit))
-        else:
-            time_series_client.add_time_series(time_series=time_series_trip_visit)
+        measure = measures[point_iri]
+        if measure is None:
+            measure = kg_client.instantiate_window()
+            time_series_client.add_columns(
+                time_series_iri=kg_client.get_time_series_iri(point_iri),
+                data_iri=[measure],
+                class_list=[stack_clients_view.java.lang.Class.forName('java.lang.String')])
 
-    if scheduled:
-        # Invalidate only observations for the affected trajectories and local day.
-        # Commit together with trip time series; shared-table publication is retried separately.
-        progress('publishing_scheduled_time_series')
-        with pending_writes[0][1].transaction() as connection:
-            for point_iri, client, series in pending_writes:
-                exposures = kg_client.get_exposure_iris(point_iri)
-                if exposures:
-                    client.invalidate_exposures(exposures, kg_client.get_java_time_class(point_iri),
-                                                lowerbound, upperbound, connection)
-                client.tsclient.addTimeSeriesData(series, connection)
-
-    logger.info('Finished uploading trip time series for %d trajectories (%d points)',
-                len(point_iris), len(detected_gps))
-    if update_timeline_table:
-        progress('publishing_timeline_trips')
-        logger.info('Preparing shared-table trip assignments for %d points', len(detected_gps))
-        # One transaction publishes the completed result across all trajectories.
-        assignments = []
-        for point_iri, point_data in detected_gps.groupby('_point_iri', sort=False):
+        point_data = point_data.sort_values('utc_date')
+        times = point_data['_time_for_java'].tolist()
+        labels = [int(x) for x in point_data[CH_TRIP_INDEX]]
+        series = time_series_client.create_time_series(
+            times=times, data_iri_list=[trip, measure],
+            values=[labels, [window] * len(times)])
+        exposures = kg_client.get_exposure_iris(point_iri)
+        pending_writes.append((point_iri, time_series_client, series, exposures, times))
+        if update_timeline_table:
             for source_time, original_time, trip_index in zip(
-                    point_data['_source_time'], point_data['_time_for_java'],
-                    point_data[CH_TRIP_INDEX]):
+                    point_data['_source_time'], times, labels):
                 if pd.isna(source_time):
                     if isinstance(original_time, JavaObject):
                         source_time = int(original_time.toEpochMilli()) / 1000.0
                     else:
                         source_time = original_time
-                assignments.append((point_iri, float(source_time), int(trip_index)))
-        logger.info('Prepared %d trip assignments; publishing to trajectory_points', len(assignments))
-        postgis_client.update_timeline_trips(assignments)
-        logger.info('Shared-table trip publication completed: %d points', len(assignments))
+                assignments.append((point_iri, float(source_time), trip_index))
+
+    progress('publishing_processing_window')
+    with pending_writes[0][1].transaction() as connection:
+        for point, client, series, exposures, times in pending_writes:
+            if exposures:
+                first, last = times[0], times[-1]
+                if classes[point] == 'java.time.Instant':
+                    first, last = first.toString(), last.toString()
+                client.invalidate_exposures(exposures, classes[point], first, last, connection)
+            client.tsclient.addTimeSeriesData(series, connection)
+        if update_timeline_table:
+            progress('publishing_timeline_trips')
+            postgis_client.update_timeline_trips(assignments, window, connection)
+    logger.info('Published window %s with %d points', window, len(detected_gps))
 
     return 'Added trip data'
 

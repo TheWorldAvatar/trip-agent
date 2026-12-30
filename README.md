@@ -18,8 +18,35 @@ latest request, the scheduler skips that user. Each cycle includes today
 and earlier local dates with unassigned points, with one outstanding job per owner.
 A failed day cools down for one hour in memory. Restarts rediscover pending dates.
 
-Scheduled runs replace the full local day's trip assignments and invalidate exposure observations for the affected trajectories within that day. The client
-must recalculate exposures.
+Each scheduled request starts with a local calendar day. A point is pending
+if either its trip index or its processing window UUID is missing. Enabling
+the scheduler can therefore reprocess historical days and clear their exposure
+values. The client must recalculate exposures.
+
+## Processing windows
+
+Every successful nonempty detection run writes one new UUID string alongside
+the trip indices across all participating trajectories. The measure has type
+`https://www.theworldavatar.com/kg/ontoexposure/TripProcessingWindowID` and
+shares the GPS time series. Use (window UUID, trip index) to distinguish
+repeated trip numbers. Trip zero still requires session handling.
+
+Both routes expand inclusive bounds to cover complete intersecting windows.
+Bounds are the earliest and latest observations for each UUID across devices,
+including gaps between observations. Expansion follows transitive overlaps.
+A single-device request cannot overwrite part of a joint window. Use the
+authenticated Timeline route with all participating devices in that case.
+
+TripAgent acquires PostgreSQL advisory locks in sorted point IRI order
+using `hashtextextended('trip-window:' || point_iri, 0)`. Exposure writers
+should take the same locks and recheck window membership before committing.
+Trip labels, UUIDs, invalidation of registered exposure observations and
+Timeline publication (when applicable) commit together. Measure registration
+precedes this transaction.
+
+Timeline publication mirrors the UUID in `public.trajectory_points.trip_window_id`.
+Deploy SensorLoggerMobileAppAgent first. It creates the shared table and UUID column.
+TripAgent only needs read and write access to that table.
 
 ## Prerequisite
 
@@ -140,7 +167,7 @@ The subject will be either in a trip (trip != 0) or a visit (trip = 0).
 
 ## Warning
 
-Each time the agent is called, results will be overwritten if values already exist in the time series table. Also, results are likely to change if a different time bound is used, therefore it is not recommended to execute this agent with overlapping time bounds for the same trajectory.
+Overlapping requests replace complete processing windows and invalidate affected exposures.
 
 Ideally new set of results should be instantiated for each combination of parameters but it will quickly go out of hand given the number of parameters available in the module.
 
@@ -182,7 +209,7 @@ and use <https://github.com/TheWorldAvatar/hd4-stack/blob/main/stack-manager/inp
 
 ## Shared timeline trajectory table
 
-Only POST /process_trajectory_for_timeline also publishes detected trip indices to public.trajectory_points. Its main purpose is to improve efficiency of timeline's GeoServer layers.
+Timeline jobs also publish detected trip indices and window IDs to public.trajectory_points. Its main purpose is to improve efficiency of timeline's GeoServer layers.
 
 ## Background trip jobs (in memory)
 

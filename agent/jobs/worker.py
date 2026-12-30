@@ -1,10 +1,12 @@
 """Run separately from Gunicorn: python -m agent.jobs.worker."""
 from twa import agentlogging
+import os
 import threading
 import time
 from uuid import uuid4
 
 from agent.jobs.store import jobs
+from agent.utils.coordination import TrajectoryBusy
 
 logger = agentlogging.get_logger('dev')
 
@@ -56,7 +58,13 @@ def run_job(job, worker_id, store=jobs, execute=execute_job):
     heartbeat.start()
     try:
         logger.info('Starting trip job %s', job['id'])
-        result = execute(job, store, worker_id)
+        try:
+            result = execute(job, store, worker_id)
+        except TrajectoryBusy:
+            if 'scheduled_date' not in job['payload']:
+                raise
+            # Keeping this day pending avoids the one-hour failure cooldown.
+            result = "Deferred until next scheduler poll: trajectory busy"
         store.finish(job['id'], worker_id, result=result)
         logger.info('Trip job %s completed successfully in %.2f seconds: %s',
                     job['id'], time.perf_counter() - started, result)
@@ -71,7 +79,7 @@ def run_job(job, worker_id, store=jobs, execute=execute_job):
 
 
 def main():
-    worker_id = str(uuid4())
+    worker_id = os.getenv('TIMELINE_WORKER_ID') or str(uuid4())
     jobs.initialize()
     logger.info('Background trip worker %s started', worker_id)
     while True:
